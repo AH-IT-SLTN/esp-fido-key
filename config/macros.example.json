@@ -1,0 +1,41 @@
+{
+  "keyboard_layout": "de",
+  "default_os": "ask",
+  "swap_iso_keys": false,
+  "key_delay_ms": 8,
+  "rotation": 0,
+  "brightness": 70,
+  "eyes_after_s": 30,
+  "off_after_s": 300,
+  "lock_after_s": 300,
+  "pin": "",
+
+  "subjects": [
+    {
+      "name": "Work",
+      "color": "#3b82f6",
+      "entries": [
+        { "label": "E-Mail",        "text": "max.mustermann@example.com" },
+        { "label": "Signature",     "text": "Best regards\nMax Mustermann\n" },
+        { "label": "Login",         "text": "max.mustermann\tnot-a-real-password\n" }
+      ]
+    },
+    {
+      "name": "Shell",
+      "color": "#22c55e",
+      "entries": [
+        { "label": "Update (Arch)", "text": "sudo pacman -Syu\n" },
+        { "label": "Git status",    "text": "git status\n" },
+        { "label": "Docker ps",     "text": "docker ps --format '{{.Names}}\\t{{.Status}}'\n" }
+      ]
+    },
+    {
+      "name": "Private",
+      "color": "#f59e0b",
+      "entries": [
+        { "label": "Address",       "text": "Musterstraße 1, 12345 Musterstadt" },
+        { "label": "Phone",         "text": "+49 123 4567890" }
+      ]
+    }
+  ]
+}

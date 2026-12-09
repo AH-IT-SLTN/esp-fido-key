@@ -1,0 +1,6 @@
+# build output
+build/
+
+# Your personal macros: stays on this machine, never committed.
+# (Edit a copy of config/macros.example.json.)
+config/macros.json

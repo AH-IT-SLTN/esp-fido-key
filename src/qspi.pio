@@ -1,0 +1,34 @@
+; QSPI write-only output for the AMOLED controller.
+; Each 8-bit FIFO entry is shifted out as two nibbles on D0..D3,
+; data is sampled by the panel on the rising SCLK edge (side-set).
+; Single-line commands are emulated by placing one bit per nibble on D0.
+
+.program qspi_out
+.side_set 1 opt
+.wrap_target
+    out pins, 4     side 0
+    nop             side 1
+.wrap
+
+% c-sdk {
+static inline void qspi_out_program_init(PIO pio, uint sm, uint offset,
+                                         uint pin_sclk, uint pin_d0, float clkdiv) {
+    pio_sm_config c = qspi_out_program_get_default_config(offset);
+
+    pio_gpio_init(pio, pin_sclk);
+    sm_config_set_sideset_pins(&c, pin_sclk);
+    pio_sm_set_consecutive_pindirs(pio, sm, pin_sclk, 1, true);
+
+    for (uint i = 0; i < 4; i++) pio_gpio_init(pio, pin_d0 + i);
+    sm_config_set_out_pins(&c, pin_d0, 4);
+    pio_sm_set_consecutive_pindirs(pio, sm, pin_d0, 4, true);
+
+    // shift left (MSB first), autopull every 8 bits
+    sm_config_set_out_shift(&c, false, true, 8);
+    sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
+    sm_config_set_clkdiv(&c, clkdiv);
+
+    pio_sm_init(pio, sm, offset, &c);
+    pio_sm_set_enabled(pio, sm, true);
+}
+%}
