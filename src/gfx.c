@@ -28,6 +28,16 @@ void gfx_map_touch(uint16_t *x, uint16_t *y) {
     *y = (uint16_t)ly;
 }
 
+void gfx_map_vector(float *x, float *y) {
+    float tx = *x, ty = *y;
+    switch (s_rot) {
+    case 1:  *x = ty;  *y = -tx; break;
+    case 2:  *x = -tx; *y = -ty; break;
+    case 3:  *x = -ty; *y = tx;  break;
+    default: break;
+    }
+}
+
 // Logical rectangle (already clipped) -> panel framebuffer
 static void raw_rect(int x, int y, int w, int h, uint16_t c_swapped) {
     int px0, py0, pw, ph;

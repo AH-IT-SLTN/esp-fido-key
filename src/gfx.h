@@ -20,6 +20,8 @@ extern int gfx_w, gfx_h;
 void gfx_set_rotation(int degrees);
 // Convert a raw touch point (panel coordinates) to screen coordinates.
 void gfx_map_touch(uint16_t *x, uint16_t *y);
+// Same for a direction vector in panel axes (e.g. tilt).
+void gfx_map_vector(float *x, float *y);
 
 void gfx_clear(uint16_t color);
 // Restrict all drawing to a rectangle (until gfx_reset_clip)

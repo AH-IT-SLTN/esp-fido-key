@@ -68,6 +68,9 @@ add_executable(touch_typer
     src/crypto.c
     src/vault.c
     src/slot.c
+    src/imu.c
+    src/tilt.c
+    src/dial.c
     src/keyboard.c
     src/layouts.c
     src/usb_descriptors.c

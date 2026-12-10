@@ -18,6 +18,10 @@
 #define PIN_TP_INT      4
 #define PIN_TP_RST      5
 
+// QMI8658 IMU (address depends on the SA0 strap, both are tried)
+#define IMU_I2C_ADDR     0x6B
+#define IMU_I2C_ADDR_ALT 0x6A
+
 #define LCD_WIDTH       368
 #define LCD_HEIGHT      448
 

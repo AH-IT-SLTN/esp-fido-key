@@ -5,17 +5,22 @@
 //      +------------------------ idle --------------------------+
 #include "ui.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "pico/stdlib.h"
+#include "pico/rand.h"
 
+#include "dial.h"
 #include "display.h"
 #include "eyes.h"
 #include "gfx.h"
+#include "imu.h"
 #include "keyboard.h"
 #include "settings.h"
 #include "slot.h"
+#include "tilt.h"
 #include "vault.h"
 #include "macros_config.h"
 
@@ -33,6 +38,9 @@
 #define EYES_FRAME_MS 33
 #define PIN_MAX      12
 #define PIN_FREE_TRIES 3     // wrong PINs before a waiting time kicks in
+#define TILT_FRAME_MS  33
+#define TILT_FLASH_MS  250   // selected digit shown green before new numbers appear
+#define SWIPE_PX       50    // swipe length that selects a digit
 
 enum { SCR_EYES, SCR_PIN, SCR_HOST, SCR_SUBJECTS, SCR_ENTRIES };
 enum { PIN_IDLE, PIN_CHECKING, PIN_OK };
@@ -42,7 +50,7 @@ enum {
     BTN_NONE = -1,
     BTN_BACK = 1000, BTN_PREV, BTN_NEXT, BTN_HOST,
     BTN_HOST_PC, BTN_HOST_APPLE, BTN_HOST_TEST, BTN_HOST_DONE,
-    BTN_PIN_RESET, BTN_PIN_OK,
+    BTN_PIN_RESET, BTN_PIN_OK, BTN_PIN_DEL, BTN_PIN_MORE, BTN_PIN_SET,
     BTN_ITEM = 3000,        // + index
 };
 
@@ -65,6 +73,7 @@ static struct {
     int pressed;
     int start_x, start_y, last_x, last_y;
     int up_count;
+    bool woke;              // this touch switched the screen on: it does nothing else
     // PIN
     char pin[PIN_MAX + 1];
     int pin_phase;
@@ -73,6 +82,21 @@ static struct {
     absolute_time_t pin_ok_until;
     int pin_fails;
     absolute_time_t pin_wait_until;
+    // tilt PIN entry: four random digits on the four directions
+    bool tilt;              // tilt entry in use
+    bool dial;              // safe-dial entry in use
+    bool swipe;             // swipe entry in use (none of them: digit wheels)
+    int dial_press_digit;   // digit under the marker when "Set" was pressed
+    int pin_len;            // digits entered so far
+    int8_t perm[10];        // shuffled digits, shown 4 per page
+    int tilt_page;          // 0..2
+    int8_t dir_digit[4];    // digit per tilt_dir_t, -1 = empty
+    int tilt_flash_dir;
+    float tilt_raw[3];      // last IMU sample (for tilt_debug)
+    absolute_time_t tilt_flash_until;
+    absolute_time_t tilt_last;
+    absolute_time_t last_touch;     // shakes are ignored around touches
+    absolute_time_t tilt_last_frame;
     // power / animation
     absolute_time_t last_activity;
     absolute_time_t last_frame;
@@ -99,6 +123,28 @@ static uint16_t pressed_color(int id, uint16_t c) {
 
 static bool flashing(int id) {
     return ui.flash_id == id && !time_reached(ui.flash_until);
+}
+
+// PIN entered with four random digits around the middle (tilt or swipe)
+static bool four_digits(void) { return ui.tilt || ui.swipe; }
+// Any PIN entry other than the digit wheels
+static bool alt_pin(void) { return ui.tilt || ui.dial || ui.swipe; }
+
+// Direction of a swipe in progress on the PIN screen, progress 0..1
+static tilt_dir_t swipe_pending(float *prog) {
+    *prog = 0;
+    if (!ui.swipe || !ui.down || ui.woke || ui.screen != SCR_PIN) return TILT_NONE;
+    int dx = ui.last_x - ui.start_x, dy = ui.last_y - ui.start_y;
+    float dist = sqrtf((float)(dx * dx + dy * dy));
+    if (dist < 12) return TILT_NONE;
+    *prog = dist >= SWIPE_PX ? 1.0f : dist / SWIPE_PX;
+    if (abs(dx) > abs(dy)) return dx > 0 ? TILT_RIGHT : TILT_LEFT;
+    return dy > 0 ? TILT_DOWN : TILT_UP;
+}
+
+// A just-entered tilt / dial digit is shown green for a moment
+static bool tilt_flashing(void) {
+    return ui.tilt_flash_dir != TILT_NONE && !time_reached(ui.tilt_flash_until);
 }
 
 static void draw_header(const char *title, bool back, bool host_badge, uint16_t accent) {
@@ -246,6 +292,9 @@ static void draw_host(void) {
 
 #define PIN_BTN_H 56
 
+static void draw_tilt_pin(bool waiting);
+static void draw_dial_pin(bool waiting);
+
 static void pin_layout(void) {
     int top = HEADER_H + 20, bottom = gfx_h - PIN_BTN_H - 24;
     slot_layout(MARGIN + 8, top, gfx_w - 2 * MARGIN - 16, bottom - top);
@@ -273,7 +322,14 @@ static void draw_pin(void) {
     } else {
         snprintf(title, sizeof title, "Enter PIN");
     }
+#if CFG_TILT_DEBUG
+    if ((ui.tilt || ui.dial) && ui.pin_phase == PIN_IDLE && !waiting)    // raw IMU values in 1/100 g
+        snprintf(title, sizeof title, "x%+d y%+d z%+d", (int)(ui.tilt_raw[0] * 100),
+                 (int)(ui.tilt_raw[1] * 100), (int)(ui.tilt_raw[2] * 100));
+#endif
     draw_header(title, false, false, accent);
+    if (four_digits()) { draw_tilt_pin(waiting); return; }
+    if (ui.dial) { draw_dial_pin(waiting); return; }
 
     pin_layout();
     slot_draw(band);
@@ -291,6 +347,167 @@ static void draw_pin(void) {
     gfx_text_centered(x + w / 2, y + (PIN_BTN_H - 24) / 2, "OK", &Font24,
                       (busy || waiting) ? C_GREY : C_WHITE, 0);
     add_button(x, y, w, PIN_BTN_H, BTN_PIN_OK);
+}
+
+// ---- tilt PIN entry -------------------------------------------------------
+#define TILT_PAGES 3
+
+static void tilt_show_page(void) {
+    int8_t d[4] = {-1, -1, -1, -1};
+    for (int i = 0; i < 4 && ui.tilt_page * 4 + i < 10; i++) d[i] = ui.perm[ui.tilt_page * 4 + i];
+    for (int i = 3; i > 0; i--) {               // random position for each digit
+        int j = (int)(get_rand_32() % (uint32_t)(i + 1));
+        int8_t t = d[i]; d[i] = d[j]; d[j] = t;
+    }
+    memcpy(ui.dir_digit, d, sizeof d);
+    ui.dirty = true;
+}
+
+// New random digits; every digit is on one of the TILT_PAGES pages
+static void tilt_new_numbers(void) {
+    for (int i = 0; i < 10; i++) ui.perm[i] = (int8_t)i;
+    for (int i = 9; i > 0; i--) {
+        int j = (int)(get_rand_32() % (uint32_t)(i + 1));
+        int8_t t = ui.perm[i]; ui.perm[i] = ui.perm[j]; ui.perm[j] = t;
+    }
+    ui.tilt_page = 0;
+    tilt_show_page();
+}
+
+// Start (or restart) tilt / dial PIN entry
+static void imu_pin_start(void) {
+    memset(ui.pin, 0, sizeof ui.pin);
+    ui.pin_len = 0;
+    ui.tilt_flash_dir = TILT_NONE;
+    if (ui.dial) {
+        dial_reset();
+    } else {
+        tilt_new_numbers();
+        tilt_reset();
+    }
+    ui.tilt_last_frame = get_absolute_time();
+}
+
+static void draw_tilt_tile(int cx, int cy, int size, int dir, bool active) {
+    int d = ui.dir_digit[dir];
+    int x = cx - size / 2, y = cy - size / 2;
+    float prog = 0;
+    bool fl = ui.tilt_flash_dir == dir && !time_reached(ui.tilt_flash_until);
+    tilt_dir_t pend = ui.swipe ? swipe_pending(&prog) : tilt_holding(&prog);
+    bool held = active && pend == (tilt_dir_t)dir && d >= 0;
+    uint16_t bg = d < 0 ? C_DARK : fl ? C_GREEN : held ? gfx_dim(C_ACCENT) : C_PANEL;
+    gfx_fill_round_rect(x, y, size, size, 14, bg);
+    if (held) gfx_fill_rect(x + 10, y + size - 10, (int)((size - 20) * prog), 4, C_WHITE);
+    if (d < 0) return;
+    const font_t *f = &Font24;
+    int sc = size >= 56 ? 2 : 1;
+    int gw = f->Width * sc, gh = f->Height * sc;
+    gfx_char_scaled(cx - gw / 2, cy - gh / 2, (char)('0' + d), f,
+                    fl ? C_BLACK : active ? C_WHITE : C_GREY, sc);
+}
+
+// Entered digits as dots; returns the y below them
+static int draw_pin_dots(void) {
+    int n = CFG_PIN_LEN, dot = 14, dgap = 10;
+    int dx = (gfx_w - (n * dot + (n - 1) * dgap)) / 2, dy = HEADER_H + 14;
+    for (int i = 0; i < n; i++)
+        gfx_fill_round_rect(dx + i * (dot + dgap), dy, dot, dot, dot / 2,
+                            i < ui.pin_len ? C_WHITE : C_PANEL);
+    return dy + dot + 12;
+}
+
+// "Delete" on the left, another button on the right
+static void draw_pin_buttons(bool active, int right_id, const char *right_label) {
+    int y = gfx_h - PIN_BTN_H - 12, gapx = 12;
+    int w = (gfx_w - 2 * MARGIN - gapx) / 2;
+    bool can_del = active && ui.pin_len > 0;
+    gfx_fill_round_rect(MARGIN, y, w, PIN_BTN_H, 14, pressed_color(BTN_PIN_DEL, can_del ? C_PANEL : C_DARK));
+    gfx_text_centered(MARGIN + w / 2, y + (PIN_BTN_H - 24) / 2, "Delete", &Font24,
+                      can_del ? C_WHITE : C_GREY, 0);
+    add_button(MARGIN, y, w, PIN_BTN_H, BTN_PIN_DEL);
+
+    int x = MARGIN + w + gapx;
+    uint16_t bg = right_id == BTN_PIN_SET ? C_ACCENT : C_PANEL;
+    gfx_fill_round_rect(x, y, w, PIN_BTN_H, 14, pressed_color(right_id, active ? bg : C_DARK));
+    gfx_text_centered(x + w / 2, y + (PIN_BTN_H - 24) / 2, right_label, &Font24,
+                      active ? C_WHITE : C_GREY, 0);
+    add_button(x, y, w, PIN_BTN_H, right_id);
+}
+
+static void draw_tilt_pin(bool waiting) {
+    bool busy = ui.pin_phase != PIN_IDLE;
+    bool active = !busy && !waiting;
+
+    // four tiles around the middle
+    int top = draw_pin_dots(), bottom = gfx_h - PIN_BTN_H - 20;
+    int cx = gfx_w / 2, cy = (top + bottom) / 2;
+    int size = (bottom - top - 12) / 3;
+    if (size > 76) size = 76;
+    int offy = size + 6;
+    int offx = offy * 3 / 2;
+    if (offx > gfx_w / 2 - size / 2 - MARGIN) offx = gfx_w / 2 - size / 2 - MARGIN;
+    draw_tilt_tile(cx, cy - offy, size, TILT_UP, active);
+    draw_tilt_tile(cx + offx, cy, size, TILT_RIGHT, active);
+    draw_tilt_tile(cx, cy + offy, size, TILT_DOWN, active);
+    draw_tilt_tile(cx - offx, cy, size, TILT_LEFT, active);
+
+    // ball showing the current tilt (or swipe); it reaches a tile when that selects
+    float tx = 0, ty = 0;
+    if (ui.tilt) {
+        tilt_position(&tx, &ty);
+    } else if (ui.down) {
+        tx = (float)(ui.last_x - ui.start_x) / SWIPE_PX;
+        ty = (float)(ui.last_y - ui.start_y) / SWIPE_PX;
+    }
+    if (tx > 1.2f) tx = 1.2f; else if (tx < -1.2f) tx = -1.2f;
+    if (ty > 1.2f) ty = 1.2f; else if (ty < -1.2f) ty = -1.2f;
+    int r = 11;
+    int bx = cx + (int)(tx * (offx - size / 2)), by = cy + (int)(ty * (offy - size / 2));
+    gfx_fill_round_rect(cx - 4, cy - 4, 8, 8, 4, C_PANEL);
+    gfx_fill_round_rect(bx - r, by - r, 2 * r, 2 * r, r,
+                        active && !(ui.tilt && tilt_wait_neutral()) ? C_WHITE : C_GREY);
+
+    char more[32];
+    snprintf(more, sizeof more, "More %d/%d", ui.tilt_page + 1, TILT_PAGES);
+    draw_pin_buttons(active, BTN_PIN_MORE, more);
+}
+
+// ---- safe-dial PIN entry ----------------------------------------------------
+static void draw_dial_pin(bool waiting) {
+    bool busy = ui.pin_phase != PIN_IDLE;
+    bool active = !busy && !waiting;
+    bool fl = tilt_flashing();
+
+    int top = draw_pin_dots(), bottom = gfx_h - PIN_BTN_H - 20;
+    int cx = gfx_w / 2, cy = (top + bottom) / 2;
+    int R = (bottom - top) / 2;
+    if (R > (gfx_w - 2 * MARGIN) / 2) R = (gfx_w - 2 * MARGIN) / 2;
+    int wr = R > 110 ? 30 : 22;                     // marker window radius
+    int rr = R - wr - 4;                            // radius of the digit ring
+
+    gfx_fill_round_rect(cx - R, cy - R, 2 * R, 2 * R, R, C_DARK);
+    // fixed marker window at the top
+    uint16_t win = fl ? C_GREEN : active ? C_ACCENT : C_PANEL;
+    gfx_fill_round_rect(cx - wr, cy - rr - wr, 2 * wr, 2 * wr, wr, win);
+
+    const font_t *f = &Font24;
+    int sc = wr >= 30 ? 2 : 1;
+    int sel = dial_digit();
+    float base = dial_angle();
+    for (int i = 0; i < 10; i++) {
+        float a = (base + i * DIAL_STEP_DEG) * 0.01745329f;   // clockwise from the top
+        int x = cx + (int)lroundf(rr * sinf(a)), y = cy - (int)lroundf(rr * cosf(a));
+        bool in_win = i == sel && !dial_moving();
+        int s = in_win ? sc : 1;
+        uint16_t c = in_win ? (fl ? C_BLACK : C_WHITE) : active ? RGB565(170, 170, 180) : C_GREY;
+        gfx_char_scaled(x - f->Width * s / 2, y - f->Height * s / 2, (char)('0' + i), f, c, s);
+    }
+    // hub with a tick towards the marker, so the dial reads as a knob
+    int hub = rr / 3;
+    gfx_fill_round_rect(cx - hub, cy - hub, 2 * hub, 2 * hub, hub, C_PANEL);
+    gfx_fill_round_rect(cx - 3, cy - hub + 6, 6, hub / 2, 3, active ? C_WHITE : C_GREY);
+
+    draw_pin_buttons(active, BTN_PIN_SET, "Set");
 }
 
 static void render(void) {
@@ -340,6 +557,7 @@ static void leave_eyes(void) {
         ui.pin_phase = PIN_IDLE;
         slot_init(CFG_PIN_LEN);
         pin_layout();
+        if (alt_pin()) imu_pin_start();
         go(SCR_PIN);
     } else {
         unlocked();
@@ -387,9 +605,8 @@ static void type_test(void) {
     type_text(BTN_HOST_TEST, t);
 }
 
-static void pin_ok(void) {
-    if (ui.pin_phase != PIN_IDLE || !time_reached(ui.pin_wait_until) || slot_moving()) return;
-    slot_get_pin(ui.pin);
+// Check the PIN in ui.pin
+static void pin_check(void) {
     ui.pin_error = false;
     ui.pin_phase = PIN_CHECKING;
     render();                                       // "Checking..." during key derivation
@@ -402,6 +619,7 @@ static void pin_ok(void) {
         ui.pin_phase = PIN_IDLE;
         ui.pin_error = true;
         slot_init(CFG_PIN_LEN);                     // start over from 0
+        if (alt_pin()) imu_pin_start();
         if (++ui.pin_fails >= PIN_FREE_TRIES) {     // 5 s, 10 s, 20 s ... max 5 min
             int shift = ui.pin_fails - PIN_FREE_TRIES;
             uint32_t secs = 5u << (shift > 6 ? 6 : shift);
@@ -412,8 +630,57 @@ static void pin_ok(void) {
     ui.dirty = true;
 }
 
+static void pin_ok(void) {
+    if (ui.pin_phase != PIN_IDLE || !time_reached(ui.pin_wait_until) || slot_moving()) return;
+    slot_get_pin(ui.pin);
+    pin_check();
+}
+
+// A direction was selected by tilting
+static void tilt_select(tilt_dir_t dir) {
+    int d = ui.dir_digit[dir];
+    if (d < 0 || ui.pin_len >= CFG_PIN_LEN) return;
+    ui.pin[ui.pin_len++] = (char)('0' + d);
+    ui.pin[ui.pin_len] = 0;
+    ui.pin_error = false;
+    ui.tilt_flash_dir = dir;
+    ui.tilt_flash_until = make_timeout_time_ms(TILT_FLASH_MS);
+    ui.last_activity = get_absolute_time();
+    ui.dirty = true;
+}
+
 static void pin_key(int id) {
     if (ui.pin_phase != PIN_IDLE) return;
+    if (ui.dial) {
+        if (!time_reached(ui.pin_wait_until) || tilt_flashing()) return;
+        if (id == BTN_PIN_DEL && ui.pin_len > 0) {
+            ui.pin[--ui.pin_len] = 0;
+            dial_reset();
+        }
+        if (id == BTN_PIN_SET && ui.pin_len < CFG_PIN_LEN) {
+            ui.pin[ui.pin_len++] = (char)('0' + ui.dial_press_digit);
+            ui.pin[ui.pin_len] = 0;
+            ui.tilt_flash_dir = 0;                  // green marker, then a new random position
+            ui.tilt_flash_until = make_timeout_time_ms(TILT_FLASH_MS);
+        }
+        ui.pin_error = false;
+        ui.dirty = true;
+        return;
+    }
+    if (four_digits()) {
+        if (!time_reached(ui.pin_wait_until) || tilt_flashing()) return;
+        if (id == BTN_PIN_DEL && ui.pin_len > 0) {
+            ui.pin[--ui.pin_len] = 0;
+            tilt_new_numbers();
+        }
+        if (id == BTN_PIN_MORE) {
+            ui.tilt_page = (ui.tilt_page + 1) % TILT_PAGES;
+            tilt_show_page();
+        }
+        ui.pin_error = false;
+        ui.dirty = true;
+        return;
+    }
     if (id == BTN_PIN_RESET) {
         ui.pin_error = false;
         slot_init(CFG_PIN_LEN);
@@ -483,6 +750,12 @@ void ui_init(void) {
     ui.resume = SCR_SUBJECTS;
     ui.locked = pin_enabled();
     ui.last_activity = get_absolute_time();
+    ui.tilt_flash_dir = TILT_NONE;
+    ui.tilt_last = get_absolute_time();
+    bool imu = pin_enabled() && imu_init();         // tilt PIN entry, shake to lock
+    ui.tilt = imu && CFG_PIN_INPUT == 1;
+    ui.dial = imu && CFG_PIN_INPUT == 2;
+    ui.swipe = pin_enabled() && CFG_PIN_INPUT == 3;  // touch only, no IMU needed
 
     settings_t s;
     settings_load(&s);
@@ -502,10 +775,11 @@ void ui_init(void) {
 }
 
 void ui_touch(bool down, uint16_t x, uint16_t y) {
+    if (down || ui.down) ui.last_touch = get_absolute_time();
     if (down) {
         ui.up_count = 0;
         ui.last_activity = get_absolute_time();
-        if (ui.screen == SCR_PIN && (ui.slot_drag || (!ui.down && ui.pin_phase == PIN_IDLE &&
+        if (ui.screen == SCR_PIN && !alt_pin() && (ui.slot_drag || (!ui.down && ui.pin_phase == PIN_IDLE &&
                                                      slot_hit(x, y)))) {
             if (!ui.down) {
                 ui.down = true; ui.slot_drag = true; ui.pressed = BTN_NONE;
@@ -521,9 +795,13 @@ void ui_touch(bool down, uint16_t x, uint16_t y) {
             ui.down = true;
             ui.start_x = ui.last_x = x;
             ui.start_y = ui.last_y = y;
+            ui.woke = was_off;
             ui.pressed = (was_off || ui.screen == SCR_EYES) ? BTN_NONE : hit(x, y);
+            if (ui.pressed == BTN_PIN_SET) ui.dial_press_digit = dial_digit();   // before the tap jolts it
             if (ui.pressed != BTN_NONE) ui.dirty = true;
         } else {
+            if (ui.swipe && ui.screen == SCR_PIN && (abs(x - ui.last_x) + abs(y - ui.last_y)) > 2)
+                ui.dirty = true;                    // ball follows the finger
             ui.last_x = x;
             ui.last_y = y;
         }
@@ -552,7 +830,107 @@ void ui_touch(bool down, uint16_t x, uint16_t y) {
         else if (dx > 0 && ui.screen == SCR_ENTRIES) go(SCR_SUBJECTS);
         return;
     }
+    if (ui.screen == SCR_PIN && ui.swipe && (dx * dx + dy * dy) >= SWIPE_PX * SWIPE_PX) {
+        // swipe towards a digit
+        if (!ui.woke && ui.pin_phase == PIN_IDLE && time_reached(ui.pin_wait_until) && !tilt_flashing()) {
+            if (abs(dx) > abs(dy)) tilt_select(dx > 0 ? TILT_RIGHT : TILT_LEFT);
+            else                   tilt_select(dy > 0 ? TILT_DOWN : TILT_UP);
+        }
+        return;
+    }
     if (pressed != BTN_NONE && hit(ui.last_x, ui.last_y) == pressed) activate(pressed);
+}
+
+// Read the IMU, turn tilts into digits, redraw the moving ball
+// After a tilt / swipe digit was shown green: next digits, or check the PIN
+static void four_digits_tick(void) {
+    if (ui.tilt_flash_dir != TILT_NONE && time_reached(ui.tilt_flash_until)) {
+        ui.tilt_flash_dir = TILT_NONE;
+        if (ui.pin_len >= CFG_PIN_LEN) {
+            pin_check();                            // all digits there: check right away
+        } else {
+            tilt_new_numbers();                     // fresh random digits for the next one
+        }
+        ui.dirty = true;
+    }
+}
+
+static void tilt_tick(absolute_time_t now, const float a[3], uint32_t dt) {
+    tilt_dir_t dir = tilt_update(a, dt);
+
+    float tx, ty;
+    tilt_position(&tx, &ty);
+    if (tx * tx + ty * ty > 0.25f) ui.last_activity = now;   // tilting counts as activity
+
+    bool can_select = ui.pin_phase == PIN_IDLE && time_reached(ui.pin_wait_until) && !tilt_flashing();
+    if (dir != TILT_NONE && can_select) tilt_select(dir);
+    if (absolute_time_diff_us(ui.tilt_last_frame, now) >= TILT_FRAME_MS * 1000) {
+        ui.tilt_last_frame = now;
+        ui.dirty = true;
+    }
+}
+
+static void dial_tick(absolute_time_t now) {
+    if (dial_moving()) ui.last_activity = now;      // turning counts as activity
+    if (ui.tilt_flash_dir != TILT_NONE && time_reached(ui.tilt_flash_until)) {
+        ui.tilt_flash_dir = TILT_NONE;
+        if (ui.pin_len >= CFG_PIN_LEN) pin_check(); // all digits there: check right away
+        else dial_reset();                          // new random position for the next digit
+        ui.dirty = true;
+    }
+    if (absolute_time_diff_us(ui.tilt_last_frame, now) >= TILT_FRAME_MS * 1000) {
+        ui.tilt_last_frame = now;
+        if (dial_moving()) ui.dirty = true;
+    }
+}
+
+static void lock_now(void) {
+    ui.locked = true;
+    vault_lock();                                   // wipe decrypted texts from RAM
+    if (ui.screen != SCR_EYES) go(SCR_EYES);
+}
+
+// Shake: next digits on the PIN screen, otherwise lock
+static void on_shake(void) {
+    if (ui.screen == SCR_PIN) {
+        if (four_digits() && ui.screen_on) {
+            ui.last_activity = get_absolute_time();
+            pin_key(BTN_PIN_MORE);
+        }
+        return;
+    }
+    if (pin_enabled() && !ui.locked) {
+        printf("shake: locked\n");
+        lock_now();
+    }
+}
+
+// Read the IMU every cycle (also with the screen off, so a shake always locks)
+static void imu_tick(absolute_time_t now) {
+    if (!imu_present()) return;
+    int64_t dt = absolute_time_diff_us(ui.tilt_last, now) / 1000;
+    ui.tilt_last = now;
+    if (dt > 100) dt = 100;
+    float a[3], cw = 0;
+    bool ok = imu_read(a, &cw);
+#if CFG_TILT_DEBUG
+    static absolute_time_t next_log;
+    if (time_reached(next_log)) {
+        next_log = make_timeout_time_ms(500);
+        if (ok) printf("imu: %+.2f %+.2f %+.2f g\n", a[0], a[1], a[2]);
+        else    printf("imu: read failed\n");
+    }
+    if (!ok) { a[0] = a[1] = a[2] = 9.99f; }
+    memcpy(ui.tilt_raw, a, sizeof a);
+    if (ui.screen == SCR_PIN) ui.dirty = true;
+#endif
+    if (!ok) return;
+    if (absolute_time_diff_us(ui.last_touch, now) < 400 * 1000) shake_reset();   // taps
+    else if (shake_update(a, (uint32_t)dt)) on_shake();
+    if (shake_active()) tilt_disarm();             // no digit from shaking around
+    dial_update(cw, a, (uint32_t)dt);               // always: learns the gyro offset
+    if (ui.screen == SCR_PIN && ui.tilt && ui.screen_on) tilt_tick(now, a, (uint32_t)dt);
+    if (ui.screen == SCR_PIN && ui.dial && ui.screen_on) dial_tick(now);
 }
 
 void ui_tick(void) {
@@ -562,8 +940,7 @@ void ui_tick(void) {
     if (!ui.down) {
         if (pin_enabled() && !ui.locked && CFG_LOCK_AFTER_S > 0 &&
             idle_ms > (int64_t)CFG_LOCK_AFTER_S * 1000) {
-            ui.locked = true;
-            vault_lock();                           // wipe decrypted texts from RAM
+            lock_now();
         }
         bool to_eyes = CFG_EYES_AFTER_S > 0 && idle_ms > (int64_t)CFG_EYES_AFTER_S * 1000;
         bool to_off  = CFG_OFF_AFTER_S > 0 && idle_ms > (int64_t)CFG_OFF_AFTER_S * 1000;
@@ -577,7 +954,9 @@ void ui_tick(void) {
 
     if (ui.flash_id != BTN_NONE && time_reached(ui.flash_until)) { ui.flash_id = BTN_NONE; ui.dirty = true; }
 
+    imu_tick(now);
     if (!ui.screen_on) return;
+    if (ui.screen == SCR_PIN && four_digits()) four_digits_tick();
     if (ui.screen == SCR_PIN && !time_reached(ui.pin_wait_until)) {
         static int64_t last_s = -1;
         int64_t sec = absolute_time_diff_us(now, ui.pin_wait_until) / 1000000;
@@ -596,6 +975,7 @@ void ui_tick(void) {
         if (ui.pin_phase == PIN_OK && time_reached(ui.pin_ok_until)) {
             ui.pin_phase = PIN_IDLE;
             slot_init(CFG_PIN_LEN);                 // don't leave the PIN on screen
+            if (alt_pin()) imu_pin_start();
             unlocked();
         }
     }

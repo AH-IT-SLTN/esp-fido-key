@@ -27,6 +27,8 @@ DEFAULT_COLORS = ["#3b82f6", "#22c55e", "#f59e0b", "#ef4444",
                   "#a855f7", "#14b8a6", "#ec4899", "#64748b"]
 
 
+PIN_INPUTS = {"wheels": 0, "tilt": 1, "dial": 2, "swipe": 3}
+DEFAULT_TILT_AXES = "y,-x"   # QMI8658 sits on the back of the RP2350-Touch-AMOLED-1.8
 DEFAULT_KDF_ITERATIONS = 30000   # ~1 s on the RP2350
 
 
@@ -92,6 +94,16 @@ def rgb565(color: str) -> int:
     return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
 
 
+def parse_tilt_axes(spec):
+    """'x,y' / '-y,x' ...: which sensor axis (with sign) points to panel right, panel down."""
+    m = re.fullmatch(r"\s*(-?)([xy])\s*,\s*(-?)([xy])\s*", str(spec))
+    if not m or m.group(2) == m.group(4):
+        raise ConfigError("tilt_axes must look like 'x,y', '-x,y', 'y,-x' ... (each of x and y once)")
+    axis = {"x": 0, "y": 1}
+    return ((axis[m.group(2)], -1 if m.group(1) else 1),
+            (axis[m.group(4)], -1 if m.group(3) else 1))
+
+
 def load(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -114,6 +126,9 @@ def load(path):
     pin = str(cfg.get("pin", ""))
     if pin and not re.fullmatch(r"[0-9]{4,12}", pin):
         raise ConfigError("pin must be empty or 4-12 digits")
+    parse_tilt_axes(cfg.get("tilt_axes", DEFAULT_TILT_AXES))
+    if cfg.get("pin_input", "tilt") not in PIN_INPUTS:
+        raise ConfigError(f"pin_input must be one of {sorted(PIN_INPUTS)}")
     if int(cfg.get("kdf_iterations", DEFAULT_KDF_ITERATIONS)) < 1000:
         raise ConfigError("kdf_iterations must be at least 1000")
 
@@ -181,7 +196,18 @@ def generate(cfg) -> str:
     L.append(f"#define CFG_OFF_AFTER_S     {int(cfg.get('off_after_s', 300))}")
     L.append(f"#define CFG_LOCK_AFTER_S    {int(cfg.get('lock_after_s', 300))}")
     L.append(f"#define CFG_ENCRYPTED       {1 if pin else 0}")
-    L.append(f"#define CFG_PIN_LEN         {len(pin)}   /* number of reels on the PIN screen */")
+    L.append(f"#define CFG_PIN_LEN         {len(pin)}   /* number of PIN digits */")
+    (tx, txs), (ty, tys) = parse_tilt_axes(cfg.get("tilt_axes", DEFAULT_TILT_AXES))
+    L.append(f"#define CFG_PIN_INPUT       {PIN_INPUTS[cfg.get('pin_input', 'tilt')]}   /* 0 wheels, 1 tilt, 2 dial, 3 swipe */")
+    # sensor xy -> panel xy is a rotation (det +1: sensor z points into the screen)
+    # or a mirror (det -1: sensor z points out of it); decides the gyro's clockwise sign
+    det = txs * tys if tx == 0 else -(txs * tys)
+    L.append(f"#define CFG_GYRO_CW_SIGN    ({det})")
+    L.append(f"#define CFG_TILT_DEBUG      {1 if cfg.get('tilt_debug', False) else 0}")
+    L.append(f"#define CFG_TILT_X_AXIS     {tx}")
+    L.append(f"#define CFG_TILT_X_SIGN     ({txs})")
+    L.append(f"#define CFG_TILT_Y_AXIS     {ty}")
+    L.append(f"#define CFG_TILT_Y_SIGN     ({tys})")
     L.append("")
     L.append("#ifdef CFG_WANT_DATA")
     L.append(f"#define CFG_SUBJECT_COUNT {len(subjects)}")
