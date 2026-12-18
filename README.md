@@ -25,31 +25,36 @@ is a plain USB HID keyboard.
   **Type test text** button so you can check the result in a text field.
 - When idle (and at start-up) a pair of **googly eyes** looks around, blinks, sometimes goes
   cross-eyed or rolls its eyes, and dozes off after a while. Touch the screen and the eyes
-  look at your finger. Let go and the menu opens.
+  look at your finger. Press the **PWR key** (next to BOOT) to continue: it opens the PIN
+  screen, or the menu if the board is already unlocked. Touch alone never leaves the eyes.
 - Both board revisions are supported and **detected automatically**: V1 (SH8601 + FT3168)
   and V2 (CO5300 + CST820).
 - Paging with `<` `>` buttons or by swiping up/down. Swiping right goes back.
 - **PIN entry by tilting:** four random digits sit above, below, left and right of a ball.
-  Tilt the board towards the digit you want (about 22°, held briefly). The tile turns green,
-  then four new random digits appear. Tilt back to the middle before the next digit. If the
-  digit you need isn't shown, shake the board or tap **More** (each digit is on one of the
-  3 pages). **Delete** removes the last digit. The PIN is checked as soon as all digits are
-  entered.
+  Exactly one of them is the right next digit of your PIN. Tilt the board towards it (about
+  22°, held briefly). The tile turns green, then four new random digits appear in new places.
+  Tilt back to the middle before the next digit. There is no "more" page. **Delete** removes
+  the last digit. Press the **PWR key** (the button next to BOOT) or tap
+  **Enter** to check the PIN. The screen shows only the digits entered so far, not the PIN
+  length.
   Tilting is measured from how you hold the board when the PIN screen opens, so it works
   lying on a desk or held at an angle (screen facing up, not steeper than about 45°).
 - **PIN entry by swiping** (`"pin_input": "swipe"`): the same screen with four random
   digits, but you swipe anywhere on the screen towards the digit you want instead of tilting.
   The ball follows your finger, the tile fills up, and the digit is entered when you lift the
-  finger. **More** (or a shake), **Delete** and the random positions work as with tilting.
-  Needs no IMU.
+  finger. The four digits, **Delete**, the random positions and **Enter** / the PWR key work
+  as with tilting. Needs no IMU.
 - **PIN entry with a safe dial** (`"pin_input": "dial"`): a ring with the digits 0–9 turns
   when you rotate the board in its own plane, flat on the desk or in your hand. Turn until
   the digit you want is in the blue window at the top (18° per digit, the ring snaps to the
-  nearest digit), then tap **Set**. After each digit the ring jumps to a random position, so
+  nearest digit), then tap **Set** (or press the PWR key). After each digit the ring jumps to a random position, so
   watching your hand reveals nothing. **Delete** removes the last digit. The gyro offset is
   learned while the board lies still, so the ring does not drift.
 - Without an IMU (or with `"pin_input": "wheels"`), digit wheels are used instead: swipe or
-  tap the wheels, then press **OK**.
+  tap the wheels, then press **OK** (or the PWR key).
+- **PWR key:** on the PIN screen it acts as Enter. On the eyes screen it opens the PIN screen
+  (or the menu if already unlocked), and with the screen off it only wakes it. Don't hold it for several seconds: the power chip
+  (AXP2101) uses a long press to switch the board off when it runs on battery.
 - **Shake to lock:** while unlocked, shake the board firmly (a few quick back-and-forth
   moves). It locks at once and wipes the decrypted texts from RAM, even with the screen off.
   Taps on the screen don't count as shaking.
@@ -108,7 +113,7 @@ $EDITOR config/macros.json
 | `eyes_after_s` | Seconds of inactivity before the eyes come back (`0` = never) |
 | `off_after_s` | Seconds of inactivity before the screen turns off (`0` = never) |
 | `lock_after_s` | Seconds of inactivity before the PIN is required again (`0` = never) |
-| `pin` | 4–12 digits. Encrypts all strings and locks the device. Leave empty for no lock and **no encryption**. 10–12 digits recommended (see below) |
+| `pin` | 4–12 digits. Encrypts all strings and locks the device. Leave empty for no lock and **no encryption**. 10–12 digits recommended (see below). With `tilt` / `swipe` the PIN itself is stored in the firmware |
 | `pin_input` | `tilt` (default): enter the PIN by tilting the board. `swipe`: swipe towards the digit. `dial`: turn the board like a safe dial. `wheels`: digit wheels on the touchscreen |
 | `tilt_axes` | Only if tilting goes the wrong way: which IMU axis points to the right and down on the unrotated screen, e.g. `y,-x` (default, right for this board), `y,x`, `x,y`, `-x,y`. Screen `rotation` is applied automatically |
 | `tilt_debug` | `true` shows the raw IMU values (x/y/z in 1/100 g) in the PIN screen header and logs them on UART. For setting up `tilt_axes`; turn it off again afterwards |
@@ -171,6 +176,12 @@ instead of auto-detecting it.
   `lock_after_s`) overwrites the decrypted copy.
 - Tilt, swipe and dial entry show the digits in random positions, so someone who only sees the
   hand movements (not the screen) does not learn the PIN.
+- **Tilt and swipe entry store the PIN in the firmware**, unencrypted, because the device
+  has to know which of the four digits is the right one. Whoever copies the flash reads the
+  PIN directly, and the encryption no longer protects anything against that. On the device
+  itself there are only 4 choices per digit (256 for a 4-digit PIN instead of 10,000), and
+  someone who watches several unlocks sees which digit keeps coming back. Use `dial` or
+  `wheels` if that matters to you.
 - After 3 wrong PINs, the keypad waits 5 s, then 10 s, 20 s, and so on, up to 5 minutes.
 - Visible without the PIN: the number of subjects and entries, the subject colours, and the
   PIN length (shown as dots / number of wheels).

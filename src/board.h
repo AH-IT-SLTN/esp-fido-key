@@ -18,6 +18,10 @@
 #define PIN_TP_INT      4
 #define PIN_TP_RST      5
 
+// PWR key (next to BOOT): goes to the AXP2101 PWRON pin and, through a
+// BSS138 level shifter with a 10K pull-up, to this GPIO. Low = pressed.
+#define PIN_KEY         18
+
 // QMI8658 IMU (address depends on the SA0 strap, both are tried)
 #define IMU_I2C_ADDR     0x6B
 #define IMU_I2C_ADDR_ALT 0x6A

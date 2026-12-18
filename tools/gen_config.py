@@ -30,6 +30,7 @@ DEFAULT_COLORS = ["#3b82f6", "#22c55e", "#f59e0b", "#ef4444",
 PIN_INPUTS = {"wheels": 0, "tilt": 1, "dial": 2, "swipe": 3}
 DEFAULT_TILT_AXES = "y,-x"   # QMI8658 sits on the back of the RP2350-Touch-AMOLED-1.8
 DEFAULT_KDF_ITERATIONS = 30000   # ~1 s on the RP2350
+FOUR_DIGIT_INPUTS = ("tilt", "swipe")   # 4 digits shown, one is the right one; Enter submits
 
 
 class ConfigError(Exception):
@@ -139,7 +140,11 @@ def load(path):
     warnings = []
     if not pin:
         warnings.append("no 'pin' set - texts are stored UNENCRYPTED on the device")
-    elif len(pin) < 8:
+    elif cfg.get("pin_input", "tilt") in FOUR_DIGIT_INPUTS:
+        warnings.append(f"pin_input '{cfg.get('pin_input', 'tilt')}' stores the PIN in the firmware "
+                        "(it shows the right digit among 4): whoever reads the flash or tries "
+                        "on the device gets in easily")
+    if pin and len(pin) < 8:
         warnings.append(f"pin has only {len(pin)} digits - a copied flash image could be "
                         "brute-forced quickly; 10-12 digits recommended")
     for i, subj in enumerate(subjects):
@@ -197,6 +202,8 @@ def generate(cfg) -> str:
     L.append(f"#define CFG_LOCK_AFTER_S    {int(cfg.get('lock_after_s', 300))}")
     L.append(f"#define CFG_ENCRYPTED       {1 if pin else 0}")
     L.append(f"#define CFG_PIN_LEN         {len(pin)}   /* number of PIN digits */")
+    shown = pin if cfg.get("pin_input", "tilt") in FOUR_DIGIT_INPUTS else ""
+    L.append(f'#define CFG_PIN_SHOWN       "{shown}"   /* tilt / swipe: right digit is among the 4 shown */')
     (tx, txs), (ty, tys) = parse_tilt_axes(cfg.get("tilt_axes", DEFAULT_TILT_AXES))
     L.append(f"#define CFG_PIN_INPUT       {PIN_INPUTS[cfg.get('pin_input', 'tilt')]}   /* 0 wheels, 1 tilt, 2 dial, 3 swipe */")
     # sensor xy -> panel xy is a rotation (det +1: sensor z points into the screen)
